@@ -48,18 +48,19 @@ state_*.db
 .env.*
 
 # ------------------------------------------
-# 6. Legacy Scratch / Debug File Patterns (Root-Anchored Only)
-# (Explanatory Note: Anchored to root to prevent accidental tracking of root-level
-# scratch tests, spec prompts, or dump logs from development sessions without
-# affecting legitimate test modules in subdirectories)
+# 6. Local Test & Scratch Files (Root-Anchored)
 # ------------------------------------------
 /test_*.rs
-/spec_prompt.*
 /recent_*.txt
 /recent_*.json
 
 # ------------------------------------------
-# 7. IDE & Editor Files
+# 7. Generated Test Fixtures
+# ------------------------------------------
+tests/fixtures/
+
+# ------------------------------------------
+# 8. IDE & Editor Files
 # ------------------------------------------
 .vscode/
 .idea/
@@ -69,7 +70,7 @@ state_*.db
 *~
 
 # ------------------------------------------
-# 8. Cross-Platform OS System Files
+# 9. Cross-Platform OS System Files
 # ------------------------------------------
 # Windows
 *.pdb
@@ -88,9 +89,3 @@ ehthumbs.db
 # Linux
 .directory
 .Trash-*
-
-# ------------------------------------------
-# 9. AI Tool & Environment Metadata
-# ------------------------------------------
-.gemini/
-.agents/

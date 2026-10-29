@@ -1,9 +1,13 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn ensure_small_dataset() -> PathBuf {
+    let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/small_dataset");
-    if path.exists() {
+    if path.join("VID_0020.MP4.json").exists() {
         return path;
     }
     fs::create_dir_all(&path).unwrap();
@@ -72,8 +76,9 @@ pub fn ensure_small_dataset() -> PathBuf {
 }
 
 pub fn ensure_edge_case_dataset() -> PathBuf {
+    let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/edge_cases");
-    if path.exists() {
+    if path.join("写真.JPG.json").exists() {
         return path;
     }
     fs::create_dir_all(&path).unwrap();
