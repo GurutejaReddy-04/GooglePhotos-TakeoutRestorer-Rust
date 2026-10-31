@@ -16,6 +16,14 @@ impl GpsCoordinate {
     pub fn is_real(&self) -> bool {
         !self.is_null_island()
     }
+
+    pub fn is_valid(&self) -> bool {
+        self.latitude.is_finite()
+            && self.longitude.is_finite()
+            && (-90.0..=90.0).contains(&self.latitude)
+            && (-180.0..=180.0).contains(&self.longitude)
+            && self.is_real()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,12 +76,18 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedMetadata, AppError> {
         return Err(AppError::NoTimestamp);
     }
 
-    let geo = raw.geo_data_exif.or(raw.geo_data);
-    let gps = geo.map(|g| GpsCoordinate {
-        latitude: g.latitude,
-        longitude: g.longitude,
-        altitude: g.altitude,
-    });
+    let to_valid_gps = |g: GeoData| -> Option<GpsCoordinate> {
+        let coord = GpsCoordinate {
+            latitude: g.latitude,
+            longitude: g.longitude,
+            altitude: g.altitude.filter(|a| a.is_finite()),
+        };
+        coord.is_valid().then_some(coord)
+    };
+    let gps = raw
+        .geo_data_exif
+        .and_then(to_valid_gps)
+        .or_else(|| raw.geo_data.and_then(to_valid_gps));
 
     Ok(ParsedMetadata {
         title: raw.title.filter(|s| !s.is_empty()),
@@ -128,5 +142,47 @@ mod tests {
 
         let err = parse(json.as_bytes()).unwrap_err();
         assert!(matches!(err, AppError::NoTimestamp));
+    }
+
+    #[test]
+    fn test_null_island_geo_data_omitted() {
+        let json = r#"{
+            "title": "photo.jpg",
+            "photoTakenTime": { "timestamp": "1610000000" },
+            "geoData": { "latitude": 0.0, "longitude": 0.0, "altitude": 0.0 },
+            "geoDataExif": { "latitude": 0.0, "longitude": 0.0, "altitude": 0.0 }
+        }"#;
+        let parsed = parse(json.as_bytes()).unwrap();
+        assert!(
+            parsed.gps.is_none(),
+            "Null Island (0, 0) must not be treated as real GPS"
+        );
+    }
+
+    #[test]
+    fn test_null_island_exif_falls_back_to_valid_geo_data() {
+        let json = r#"{
+            "title": "photo.jpg",
+            "photoTakenTime": { "timestamp": "1610000000" },
+            "geoData": { "latitude": 40.7128, "longitude": -74.0060, "altitude": 10.0 },
+            "geoDataExif": { "latitude": 0.0, "longitude": 0.0, "altitude": 0.0 }
+        }"#;
+        let parsed = parse(json.as_bytes()).unwrap();
+        let gps = parsed
+            .gps
+            .expect("Should fall back to valid geoData when geoDataExif is (0, 0)");
+        assert_eq!(gps.latitude, 40.7128);
+        assert_eq!(gps.longitude, -74.0060);
+    }
+
+    #[test]
+    fn test_out_of_range_gps_rejected() {
+        let json = r#"{
+            "title": "photo.jpg",
+            "photoTakenTime": { "timestamp": "1610000000" },
+            "geoData": { "latitude": 999.0, "longitude": -999.0, "altitude": 0.0 }
+        }"#;
+        let parsed = parse(json.as_bytes()).unwrap();
+        assert!(parsed.gps.is_none());
     }
 }
