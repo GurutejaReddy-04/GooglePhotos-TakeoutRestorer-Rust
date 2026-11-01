@@ -163,9 +163,28 @@ impl ExifToolEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| AppError::ExifToolLaunchFailed(e.to_string()))?;
+        let mut child = {
+            #[cfg(unix)]
+            {
+                let mut attempt = 0u64;
+                loop {
+                    match cmd.spawn() {
+                        Ok(c) => break c,
+                        Err(e) if e.raw_os_error() == Some(26) && attempt < 5 => {
+                            // Retry transient ETXTBSY when concurrent threads spawn subprocesses.
+                            attempt += 1;
+                            std::thread::sleep(Duration::from_millis(10 * attempt));
+                        }
+                        Err(e) => return Err(AppError::ExifToolLaunchFailed(e.to_string())),
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                cmd.spawn()
+                    .map_err(|e| AppError::ExifToolLaunchFailed(e.to_string()))?
+            }
+        };
 
         if let Some(ref supervisor) = *GLOBAL_JOB_SUPERVISOR {
             supervisor.attach_child(&child);
@@ -351,7 +370,7 @@ pub fn build_metadata_args(
     let is_video = ext == "mp4" || ext == "mov";
 
     let formatted_time = if timezone_enabled {
-        if let Some(gps) = &metadata.gps {
+        if let Some(gps) = metadata.gps.as_ref().filter(|g| g.is_valid()) {
             crate::timezone::format_localized_time(
                 gps.latitude,
                 gps.longitude,
@@ -375,7 +394,7 @@ pub fn build_metadata_args(
     }
 
     if gps_enabled {
-        if let Some(gps) = &metadata.gps {
+        if let Some(gps) = metadata.gps.as_ref().filter(|g| g.is_valid()) {
             let lat_ref = if gps.latitude >= 0.0 { "N" } else { "S" };
             let lon_ref = if gps.longitude >= 0.0 { "E" } else { "W" };
 
@@ -465,10 +484,7 @@ impl Drop for ProcessState {
 
 impl Drop for ExifToolEngine {
     fn drop(&mut self) {
-        let mut process_guard = match self.process.lock() {
-            Ok(guard) => guard,
-            Err(_) => return,
-        };
+        let mut process_guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(process_state) = process_guard.take() {
             debug!("Shutting down ExifTool engine");
             drop(process_state);
@@ -702,6 +718,25 @@ mod tests {
         assert!(!args_disabled.iter().any(|a| a.starts_with("-GPSLatitude")));
         assert!(!args_disabled.iter().any(|a| a.starts_with("-GPSLongitude")));
         assert!(!args_disabled.iter().any(|a| a.starts_with("-GPSAltitude")));
+    }
+
+    #[test]
+    fn test_null_island_gps_not_emitted_in_exif_args() {
+        let meta = ParsedMetadata {
+            title: None,
+            description: None,
+            taken_timestamp: 1672531200,
+            gps: Some(GpsCoordinate {
+                latitude: 0.0,
+                longitude: 0.0,
+                altitude: Some(0.0),
+            }),
+        };
+        let target = Path::new("photo.jpg");
+        let args = build_metadata_args(target, &meta, true, true);
+        assert!(!args.iter().any(|a| a.starts_with("-GPSLatitude")));
+        assert!(!args.iter().any(|a| a.starts_with("-GPSLongitude")));
+        assert!(!args.iter().any(|a| a.starts_with("-GPSAltitude")));
     }
 
     #[test]
