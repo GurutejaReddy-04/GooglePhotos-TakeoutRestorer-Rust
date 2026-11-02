@@ -97,8 +97,11 @@ pub fn scan_inputs(
                 }
 
                 let internal_path = file_in_zip.name().to_string();
-                if internal_path.contains("..") {
-                    continue; // Skip traversal attempts
+                if internal_path.contains("..")
+                    || internal_path.starts_with('/')
+                    || internal_path.starts_with('\\')
+                {
+                    continue; // Skip unsafe traversal or absolute paths
                 }
 
                 let size = file_in_zip.size() as i64;
@@ -288,5 +291,31 @@ mod tests {
 
         assert_eq!(stats.media_count, 1);
         assert_eq!(stats.json_count, 0);
+    }
+
+    #[test]
+    fn test_scanner_zip_skips_leading_slash_entries() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempdir().unwrap();
+        let zip_path = dir.path().join("takeout.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+
+        zip.start_file("/leading_slash.jpg", options).unwrap();
+        zip.write_all(b"bad").unwrap();
+        zip.start_file("Takeout/valid.jpg", options).unwrap();
+        zip.write_all(b"good").unwrap();
+        zip.finish().unwrap();
+
+        let db = StateDatabase::open(&dir.path().join("scan.db")).unwrap();
+        let config = Config::default();
+        let cancel = AtomicBool::new(false);
+        let publisher = crate::events::Broadcaster::new();
+
+        let stats = scan_inputs(&[zip_path], &db, &config, &cancel, &publisher).unwrap();
+        assert_eq!(stats.media_count, 1);
     }
 }
