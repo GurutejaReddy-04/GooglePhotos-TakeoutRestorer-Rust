@@ -1,7 +1,60 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use sysinfo::Disks;
+
+/// Queries `(available_bytes, total_bytes)` for the volume containing `path`
+/// without triggering full-system drive enumeration on Windows.
+pub fn query_disk_space(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut target = path.to_path_buf();
+        while !target.exists() {
+            if !target.pop() {
+                break;
+            }
+        }
+        let wide_path: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_bytes_available: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let ret = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide_path.as_ptr(),
+                &mut free_bytes_available as *mut u64,
+                &mut total_bytes as *mut u64,
+                std::ptr::null_mut(),
+            )
+        };
+        if ret != 0 {
+            Some((free_bytes_available, total_bytes))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use sysinfo::Disks;
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let disks = Disks::new_with_refreshed_list();
+        let mut best_match: Option<&sysinfo::Disk> = None;
+        let mut best_len = 0;
+        for disk in &disks {
+            let mount_point = disk.mount_point();
+            if resolved.starts_with(mount_point) {
+                let len = mount_point.as_os_str().len();
+                if len > best_len {
+                    best_len = len;
+                    best_match = Some(disk);
+                }
+            }
+        }
+        best_match.map(|d| (d.available_space(), d.total_space()))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ValidationCode {
@@ -59,22 +112,9 @@ pub fn validate_destination(dest: &Path, inputs: &[PathBuf]) -> DestinationValid
     }
     let _ = fs::remove_file(test_file);
 
-    let disks = Disks::new_with_refreshed_list();
-    let mut best_match = None;
-    let mut best_len = 0;
-    let dest_str = dest.to_string_lossy().to_string();
-
-    for disk in disks.iter() {
-        let mnt = disk.mount_point().to_string_lossy().to_string();
-        if dest_str.starts_with(&mnt) && mnt.len() > best_len {
-            best_len = mnt.len();
-            best_match = Some(disk);
-        }
-    }
-
-    if let Some(disk) = best_match {
-        result.free_bytes = disk.available_space();
-        result.total_bytes = disk.total_space();
+    if let Some((free_bytes, total_bytes)) = query_disk_space(dest) {
+        result.free_bytes = free_bytes;
+        result.total_bytes = total_bytes;
     }
 
     let dest_resolved = fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
@@ -131,5 +171,20 @@ pub fn validate_inplace_zip(inputs: &[PathBuf]) -> Option<String> {
         )
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_query_disk_space_returns_positive_capacity() {
+        let dir = tempdir().unwrap();
+        if let Some((free, total)) = query_disk_space(dir.path()) {
+            assert!(total >= free);
+            assert!(total > 0);
+        }
     }
 }

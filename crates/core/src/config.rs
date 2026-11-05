@@ -156,6 +156,20 @@ impl Config {
 
         Ok(())
     }
+
+    /// Computes the effective ExifTool worker pool size from configuration.
+    pub fn effective_worker_count(&self) -> usize {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        if self.processing.high_performance {
+            cores.clamp(8, 32)
+        } else if self.processing.max_workers > 0 {
+            self.processing.max_workers.clamp(1, cores * 2)
+        } else {
+            (cores * 3 / 4).clamp(4, 16)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -212,22 +226,12 @@ impl Default for ProcessingConfig {
 #[serde(default)]
 pub struct UiConfig {
     pub theme: String,
-    pub window_width: u32,
-    pub window_height: u32,
-    pub window_maximized: bool,
-    pub window_x: Option<i32>,
-    pub window_y: Option<i32>,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: "System".to_string(),
-            window_width: 1000,
-            window_height: 750,
-            window_maximized: false,
-            window_x: None,
-            window_y: None,
         }
     }
 }
@@ -332,5 +336,20 @@ mod tests {
             imported.processing.max_workers, 4,
             "Config import must preserve user max_workers setting even if <= 12"
         );
+    }
+
+    #[test]
+    fn test_config_import_ignores_legacy_ui_window_fields() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy_ui.toml");
+
+        std::fs::write(
+            &path,
+            "version = 1\n[ui]\ntheme = \"Dark\"\nwindow_width = 1000\nwindow_height = 750\nwindow_maximized = false\n",
+        )
+        .unwrap();
+
+        let imported = Config::import(&path).unwrap();
+        assert_eq!(imported.ui.theme, "Dark");
     }
 }

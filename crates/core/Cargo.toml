@@ -25,10 +25,15 @@ tzf-rs = "0.4.8"
 once_cell = "1.19"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sysinfo = "0.30"
 filetime = "0.2"
 crossbeam-channel = "0.5"
 regex = "1.10"
+
+[target.'cfg(not(windows))'.dependencies]
+sysinfo = "0.30"
+
+[target.'cfg(windows)'.dev-dependencies]
+sysinfo = "0.30"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

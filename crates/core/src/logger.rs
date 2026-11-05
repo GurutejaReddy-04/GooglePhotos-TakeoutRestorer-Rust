@@ -2,11 +2,46 @@ use once_cell::sync::Lazy;
 use std::fs::File;
 use std::io::{self, LineWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing_subscriber::{fmt, EnvFilter};
 
 static ACTIVE_LOG_FILE: Lazy<Arc<Mutex<Option<LineWriter<File>>>>> =
     Lazy::new(|| Arc::new(Mutex::new(None)));
+
+static ANONYMOUS_LOGGING: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables filename and path redaction in restoration logs.
+pub fn set_anonymous_logging(enabled: bool) {
+    ANONYMOUS_LOGGING.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns true if filename and path redaction is currently enabled.
+pub fn is_anonymous_logging() -> bool {
+    ANONYMOUS_LOGGING.load(Ordering::Relaxed)
+}
+
+/// Formats a filename for logging, redacting it when anonymous logging is enabled.
+pub fn format_log_name(name: &str) -> String {
+    if !is_anonymous_logging() {
+        return name.to_string();
+    }
+    match Path::new(name).extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("[REDACTED].{}", ext),
+        _ => "[REDACTED]".to_string(),
+    }
+}
+
+/// Formats a filesystem path for logging, redacting it when anonymous logging is enabled.
+pub fn format_log_path(path: &Path) -> String {
+    if !is_anonymous_logging() {
+        return path.display().to_string();
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("[REDACTED].{}", ext),
+        _ => "[REDACTED]".to_string(),
+    }
+}
 
 /// A dual-destination writer that streams tracing events simultaneously to standard output
 /// and to an active restoration log file with immediate per-line flushing.
@@ -91,5 +126,25 @@ pub fn close_active_log_file() {
         if let Some(mut writer) = guard.take() {
             let _ = writer.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_anonymous_logging_redacts_names_and_paths() {
+        set_anonymous_logging(false);
+        assert_eq!(format_log_name("vacation.jpg"), "vacation.jpg");
+
+        set_anonymous_logging(true);
+        assert_eq!(format_log_name("vacation.jpg"), "[REDACTED].jpg");
+        assert_eq!(
+            format_log_path(Path::new("/secret/album/vacation.jpg")),
+            "[REDACTED].jpg"
+        );
+        assert_eq!(format_log_name("noext"), "[REDACTED]");
+        set_anonymous_logging(false);
     }
 }
