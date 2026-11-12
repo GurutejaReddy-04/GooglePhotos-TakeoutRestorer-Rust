@@ -48,6 +48,18 @@ impl FilePath {
         Ok(Self::Zip { archive, internal })
     }
 
+    pub fn to_storage_string(&self) -> String {
+        match self {
+            Self::Real {
+                base_components,
+                abs,
+            } => format!("R:{}|{}", base_components, abs.to_string_lossy()),
+            Self::Zip { archive, internal } => {
+                format!("Z:{}|{}", archive.to_string_lossy(), internal)
+            }
+        }
+    }
+
     pub fn folder(&self) -> String {
         match self {
             Self::Real { abs, .. } => abs
@@ -70,18 +82,7 @@ impl FilePath {
 
 impl ToSql for FilePath {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        let s = match self {
-            Self::Real {
-                base_components,
-                abs,
-            } => {
-                format!("R:{}|{}", base_components, abs.to_string_lossy())
-            }
-            Self::Zip { archive, internal } => {
-                format!("Z:{}|{}", archive.to_string_lossy(), internal)
-            }
-        };
-        Ok(ToSqlOutput::from(s))
+        Ok(ToSqlOutput::from(self.to_storage_string()))
     }
 }
 
@@ -204,6 +205,7 @@ pub struct MatchResult {
     pub match_confidence: Option<u8>,
     pub match_tier: Option<u8>,
     pub status: FileStatus,
+    pub has_live_video: bool,
 }
 
 pub enum StatusUpdate {
@@ -531,6 +533,7 @@ impl StateDatabase {
                     // does not poison the entire batch and break the database.
                     if let Ok(lock) = conn.lock() {
                         let mut failed_items = Vec::new();
+                        let mut succeeded_count = 0usize;
                         for item in &batch {
                             let res = match item {
                                 StatusUpdate::Completed(id) => lock.execute(
@@ -581,26 +584,32 @@ impl StateDatabase {
                                     }
                                     _ => {}
                                 }
+                            } else {
+                                succeeded_count += 1;
                             }
                         }
 
-                        if !failed_items.is_empty() {
-                            let recovery_path = db_dir.join("failed_batch.json");
-                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&recovery_path)
-                            {
-                                use std::io::Write;
-                                for item in &failed_items {
-                                    if let Ok(json) = serde_json::to_string(item) {
-                                        let _ = writeln!(f, "{}", json);
+                        // Only treat fallback as healthy recovery when at least one row succeeded.
+                        // If every row failed, leave `success = false` so persistent-failure
+                        // dormancy activates and writes the failed batch once to recovery JSONL.
+                        if succeeded_count > 0 {
+                            if !failed_items.is_empty() {
+                                let recovery_path = db_dir.join("failed_batch.json");
+                                if let Ok(mut f) = std::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(&recovery_path)
+                                {
+                                    use std::io::Write;
+                                    for item in &failed_items {
+                                        if let Ok(json) = serde_json::to_string(item) {
+                                            let _ = writeln!(f, "{}", json);
+                                        }
                                     }
                                 }
                             }
+                            success = true;
                         }
-
-                        success = true;
                     }
                 }
 
@@ -743,18 +752,7 @@ impl StateDatabase {
                 "INSERT OR IGNORE INTO json_files (path, filename, full_path) VALUES (?1, ?2, ?3)",
             )?;
             for file in files {
-                // We construct the unique full_path string for the UNIQUE constraint
-                let full = match &file.path {
-                    FilePath::Real {
-                        base_components,
-                        abs,
-                    } => {
-                        format!("R:{}|{}", base_components, abs.to_string_lossy())
-                    }
-                    FilePath::Zip { archive, internal } => {
-                        format!("Z:{}|{}", archive.to_string_lossy(), internal)
-                    }
-                };
+                let full = file.path.to_storage_string();
                 stmt.execute(params![file.path, file.filename, full])?;
             }
         }
@@ -901,21 +899,10 @@ impl StateDatabase {
 
     pub fn get_total_media_count(&self) -> Result<u64, AppError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let processable: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM media_files WHERE status IN (3, 5, 6, 7)",
-                [],
-                |r| r.get(0),
-            )
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM media_files", [], |r| r.get(0))
             .unwrap_or(0);
-        if processable > 0 {
-            Ok(processable as u64)
-        } else {
-            let total: i64 = conn
-                .query_row("SELECT COUNT(*) FROM media_files", [], |r| r.get(0))
-                .unwrap_or(0);
-            Ok(total as u64)
-        }
+        Ok(total.max(0) as u64)
     }
 
     pub fn apply_match_batch(&self, results: &[MatchResult]) -> Result<(), AppError> {
@@ -923,7 +910,7 @@ impl StateDatabase {
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "UPDATE media_files SET json_path = ?1, match_confidence = ?2, match_tier = ?3, status = ?4 WHERE id = ?5"
+                "UPDATE media_files SET json_path = ?1, match_confidence = ?2, match_tier = ?3, status = ?4, has_live_video = ?5 WHERE id = ?6"
             )?;
             for r in results {
                 stmt.execute(params![
@@ -931,6 +918,7 @@ impl StateDatabase {
                     r.match_confidence,
                     r.match_tier,
                     r.status,
+                    r.has_live_video,
                     r.id
                 ])?;
             }
@@ -940,13 +928,20 @@ impl StateDatabase {
     }
 
     pub fn get_total_pending_size(&self) -> Result<u64, AppError> {
+        self.get_total_pending_size_for_mode(false)
+    }
+
+    /// Returns total bytes of pending/ready files that require destination disk space.
+    /// In `in_place` mode, only ZIP entries (`Z:...`) require extraction space; real files
+    /// are updated in-place.
+    pub fn get_total_pending_size_for_mode(&self, in_place: bool) -> Result<u64, AppError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        // Since we only want to enforce limit on files that are being extracted (e.g. from ZIP),
-        // we can just sum the size of all pending files whose path contains "Zip".
-        // Wait, SQLite doesn't easily parse JSON path. We can just sum ALL pending files size to be safe.
-        // It over-estimates space needed if InPlace output mode is used for real files, but that is fine for a safety heuristic.
-        let mut stmt =
-            conn.prepare("SELECT SUM(size) FROM media_files WHERE status IN (?1, ?2, ?3)")?;
+        let sql = if in_place {
+            "SELECT SUM(size) FROM media_files WHERE status IN (?1, ?2, ?3) AND path LIKE 'Z:%'"
+        } else {
+            "SELECT SUM(size) FROM media_files WHERE status IN (?1, ?2, ?3)"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let size: Option<i64> = stmt.query_row(
             params![
                 FileStatus::Matched as u8,
@@ -955,7 +950,7 @@ impl StateDatabase {
             ],
             |row| row.get(0),
         )?;
-        Ok(size.unwrap_or(0) as u64)
+        Ok(size.unwrap_or(0).max(0) as u64)
     }
 
     pub fn try_mark_processing(&self, file_id: FileId) -> Result<bool, AppError> {
@@ -1003,7 +998,7 @@ impl StateDatabase {
             "UPDATE media_files 
              SET status = CASE 
                  WHEN match_confidence = 100 THEN ?1 
-                 WHEN match_confidence IS NOT NULL AND match_confidence > 0 THEN ?2 
+                 WHEN json_path IS NOT NULL THEN ?2 
                  ELSE ?3 
              END 
              WHERE status = ?4",
@@ -1136,8 +1131,14 @@ pub fn get_recent_runs(db_dir: &Path) -> Vec<RecentRun> {
                     if let Ok(mut rows) = stmt.query([]) {
                         if let Ok(Some(row)) = rows.next() {
                             if let Ok(proc_str) = row.get::<_, String>(0) {
-                                if proc_str.contains("in-place") || proc_str.contains("InPlace") {
-                                    is_inplace = true;
+                                if let Ok(val) =
+                                    serde_json::from_str::<serde_json::Value>(&proc_str)
+                                {
+                                    if val.get("output_mode").and_then(|v| v.as_str())
+                                        == Some("in-place")
+                                    {
+                                        is_inplace = true;
+                                    }
                                 }
                             }
                         }
@@ -1425,6 +1426,16 @@ mod tests {
         db.enqueue_status_update(StatusUpdate::Completed(file_id))
             .unwrap();
 
+        // Flush MUST report persistent database failure and activate dormancy
+        assert!(
+            db.flush().is_err(),
+            "Persistent DB failure must fail flush() and enter dormant mode"
+        );
+        assert!(
+            db.is_broken.load(std::sync::atomic::Ordering::SeqCst),
+            "is_broken flag must be set when all individual fallback updates fail"
+        );
+
         // Drop db to terminate writer loop cleanly
         drop(db);
 
@@ -1690,6 +1701,7 @@ mod tests {
             match_confidence: Some(100),
             match_tier: Some(1),
             status: FileStatus::Matched,
+            has_live_video: false,
         }];
         db.apply_match_batch(&results).unwrap();
 
@@ -1736,5 +1748,161 @@ mod tests {
 
         // Dropping StateDatabase should now join writer_handle immediately without hanging!
         drop(db);
+    }
+
+    #[test]
+    fn test_total_media_count_includes_matched_and_unmatched() {
+        let dir = tempdir().unwrap();
+        let db = StateDatabase::open(&dir.path().join("count.db")).unwrap();
+        let files = vec![
+            MediaFileInsert {
+                path: FilePath::Real {
+                    base_components: 0,
+                    abs: PathBuf::from("a.jpg"),
+                },
+                filename: "a.jpg".into(),
+                extension: ".jpg".into(),
+                size: 100,
+            },
+            MediaFileInsert {
+                path: FilePath::Real {
+                    base_components: 0,
+                    abs: PathBuf::from("b.jpg"),
+                },
+                filename: "b.jpg".into(),
+                extension: ".jpg".into(),
+                size: 200,
+            },
+            MediaFileInsert {
+                path: FilePath::Real {
+                    base_components: 0,
+                    abs: PathBuf::from("c.jpg"),
+                },
+                filename: "c.jpg".into(),
+                extension: ".jpg".into(),
+                size: 300,
+            },
+        ];
+        db.insert_media_batch(&files).unwrap();
+        let pending = db.load_pending_media_batch(None, 10).unwrap();
+        db.apply_match_batch(&[
+            MatchResult {
+                id: pending[0].id,
+                json_path: None,
+                match_confidence: Some(100),
+                match_tier: Some(1),
+                status: FileStatus::Matched,
+                has_live_video: false,
+            },
+            MatchResult {
+                id: pending[1].id,
+                json_path: None,
+                match_confidence: Some(80),
+                match_tier: Some(6),
+                status: FileStatus::MatchedLowConfidence,
+                has_live_video: false,
+            },
+            MatchResult {
+                id: pending[2].id,
+                json_path: None,
+                match_confidence: None,
+                match_tier: None,
+                status: FileStatus::Unmatched,
+                has_live_video: false,
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(db.get_total_media_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn test_pending_size_in_place_excludes_real_files() {
+        let dir = tempdir().unwrap();
+        let db = StateDatabase::open(&dir.path().join("size.db")).unwrap();
+        let files = vec![
+            MediaFileInsert {
+                path: FilePath::Real {
+                    base_components: 0,
+                    abs: PathBuf::from("real.jpg"),
+                },
+                filename: "real.jpg".into(),
+                extension: ".jpg".into(),
+                size: 5_000,
+            },
+            MediaFileInsert {
+                path: FilePath::Zip {
+                    archive: PathBuf::from("takeout.zip"),
+                    internal: "zip.jpg".into(),
+                },
+                filename: "zip.jpg".into(),
+                extension: ".jpg".into(),
+                size: 1_200,
+            },
+        ];
+        db.insert_media_batch(&files).unwrap();
+        let pending = db.load_pending_media_batch(None, 10).unwrap();
+        db.apply_match_batch(&[
+            MatchResult {
+                id: pending[0].id,
+                json_path: None,
+                match_confidence: Some(100),
+                match_tier: Some(1),
+                status: FileStatus::Matched,
+                has_live_video: false,
+            },
+            MatchResult {
+                id: pending[1].id,
+                json_path: None,
+                match_confidence: Some(100),
+                match_tier: Some(1),
+                status: FileStatus::Matched,
+                has_live_video: false,
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(db.get_total_pending_size_for_mode(false).unwrap(), 6_200);
+        assert_eq!(db.get_total_pending_size_for_mode(true).unwrap(), 1_200);
+    }
+
+    #[test]
+    fn test_recover_interrupted_zero_confidence_match_stays_matched_low_confidence() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("recover_zero_conf.db");
+        let file_id;
+        {
+            let db = StateDatabase::open(&db_path).unwrap();
+            db.insert_media_batch(&[MediaFileInsert {
+                path: FilePath::Real {
+                    base_components: 0,
+                    abs: PathBuf::from("fuzzy.jpg"),
+                },
+                filename: "fuzzy.jpg".into(),
+                extension: ".jpg".into(),
+                size: 100,
+            }])
+            .unwrap();
+            let pending = db.load_pending_media_batch(None, 10).unwrap();
+            file_id = pending[0].id;
+            db.apply_match_batch(&[MatchResult {
+                id: file_id,
+                json_path: Some(FilePath::Real {
+                    base_components: 0,
+                    abs: PathBuf::from("fuzzy.json"),
+                }),
+                match_confidence: Some(0),
+                match_tier: Some(7),
+                status: FileStatus::MatchedLowConfidence,
+                has_live_video: false,
+            }])
+            .unwrap();
+            assert!(db.try_mark_processing(file_id).unwrap());
+        }
+
+        let reopened = StateDatabase::open(&db_path).unwrap();
+        let ready = reopened.load_ready_media_batch(None, 10).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].status, FileStatus::MatchedLowConfidence);
     }
 }

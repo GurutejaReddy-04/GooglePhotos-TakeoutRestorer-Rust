@@ -193,6 +193,7 @@ fn test_interrupted_processing_recovery() {
             match_confidence: Some(100),
             match_tier: Some(1),
             status: FileStatus::Matched,
+            has_live_video: false,
         }])
         .unwrap();
 

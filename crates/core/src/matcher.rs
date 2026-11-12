@@ -25,6 +25,7 @@ pub struct MatchCandidate<'a> {
     pub json: &'a JsonEntry,
     pub tier: u8,
     pub confidence: u8,
+    pub is_live_photo: bool,
 }
 
 pub struct Matcher<'a> {
@@ -81,22 +82,24 @@ impl<'a> Matcher<'a> {
             .map(|media| {
                 let candidate = self.find_best_match(media);
 
-                let (json_path, match_confidence, match_tier, status) = match candidate {
-                    Some(c) => {
-                        let status = if c.confidence == 100 {
-                            FileStatus::Matched
-                        } else {
-                            FileStatus::MatchedLowConfidence
-                        };
-                        (
-                            Some(c.json.path.clone()),
-                            Some(c.confidence),
-                            Some(c.tier),
-                            status,
-                        )
-                    }
-                    None => (None, None, None, FileStatus::Unmatched),
-                };
+                let (json_path, match_confidence, match_tier, status, has_live_video) =
+                    match candidate {
+                        Some(c) => {
+                            let status = if c.confidence == 100 {
+                                FileStatus::Matched
+                            } else {
+                                FileStatus::MatchedLowConfidence
+                            };
+                            (
+                                Some(c.json.path.clone()),
+                                Some(c.confidence),
+                                Some(c.tier),
+                                status,
+                                c.is_live_photo,
+                            )
+                        }
+                        None => (None, None, None, FileStatus::Unmatched, false),
+                    };
 
                 MatchResult {
                     id: media.id,
@@ -104,6 +107,7 @@ impl<'a> Matcher<'a> {
                     match_confidence,
                     match_tier,
                     status,
+                    has_live_video,
                 }
             })
             .collect()
@@ -141,6 +145,7 @@ impl<'a> Matcher<'a> {
                     json: c,
                     tier: 1,
                     confidence: 100,
+                    is_live_photo: false,
                 });
             }
         }
@@ -156,6 +161,7 @@ impl<'a> Matcher<'a> {
                     json: c,
                     tier: 2,
                     confidence: 100,
+                    is_live_photo: false,
                 });
             }
         }
@@ -199,6 +205,7 @@ impl<'a> Matcher<'a> {
                             json: c,
                             tier: 3,
                             confidence: 100,
+                            is_live_photo: false,
                         });
                     }
                 }
@@ -266,6 +273,7 @@ impl<'a> Matcher<'a> {
                             json: c,
                             tier: 3,
                             confidence: 100,
+                            is_live_photo: false,
                         });
                     }
                 }
@@ -291,6 +299,7 @@ impl<'a> Matcher<'a> {
                         json: c,
                         tier: 3,
                         confidence: 95,
+                        is_live_photo: false,
                     });
                 }
             }
@@ -350,6 +359,7 @@ impl<'a> Matcher<'a> {
                         json: c,
                         tier: 4,
                         confidence: 100,
+                        is_live_photo: false,
                     });
                 }
             }
@@ -370,6 +380,7 @@ impl<'a> Matcher<'a> {
                     json: c,
                     tier: 4,
                     confidence: 100,
+                    is_live_photo: false,
                 });
             }
         }
@@ -451,6 +462,7 @@ impl<'a> Matcher<'a> {
                             json: c,
                             tier: 5,
                             confidence: 100,
+                            is_live_photo: true,
                         });
                     }
                 }
@@ -465,6 +477,7 @@ impl<'a> Matcher<'a> {
                     json: c,
                     tier: 5,
                     confidence: 100,
+                    is_live_photo: false,
                 });
             }
         }
@@ -492,10 +505,12 @@ impl<'a> Matcher<'a> {
                     format!("{}{}.json", truncated, lower_ext),
                 ];
 
-                let mut matches = Vec::new();
+                let mut matches: Vec<&JsonEntry> = Vec::new();
                 for v in &variants {
                     if let Some(c) = Self::get_candidate(candidates, candidates_lower, v) {
-                        matches.push(c);
+                        if !matches.iter().any(|existing| existing.path == c.path) {
+                            matches.push(c);
+                        }
                     }
                 }
 
@@ -508,6 +523,7 @@ impl<'a> Matcher<'a> {
                         json: matches[0],
                         tier: 6,
                         confidence: 90,
+                        is_live_photo: false,
                     });
                 }
             }
@@ -550,11 +566,12 @@ impl<'a> Matcher<'a> {
             if dist < min_distance {
                 min_distance = dist;
                 tie_detected = false;
-                let conf = (100 - (dist * 10)) as u8;
+                let conf = 100usize.saturating_sub(dist.saturating_mul(10)) as u8;
                 best_fuzzy = Some(MatchCandidate {
                     json: c,
                     tier: 7,
                     confidence: conf,
+                    is_live_photo: false,
                 });
             } else if dist == min_distance && min_distance <= dynamic_threshold as usize {
                 tie_detected = true;
@@ -1026,5 +1043,45 @@ mod tests {
             result.is_none(),
             "Ambiguous equidistant match must be rejected"
         );
+    }
+
+    #[test]
+    fn test_tier_6_progressive_truncation_with_extension_retained() {
+        let json_pool = vec![create_json(
+            "very_long_filename_truncated_at_boundary.jpg.supplemental-metadata.json",
+        )];
+        let config = Config::default();
+        let matcher = Matcher::new(&json_pool, &config);
+        let media = create_media(
+            1,
+            "very_long_filename_truncated_at_boundary_extra_chars.jpg",
+            ".jpg",
+        );
+
+        let result = matcher
+            .find_best_match(&media)
+            .expect("Tier 6 must match when extension is retained in truncated JSON name");
+        assert_eq!(result.tier, 6);
+        assert_eq!(
+            result.json.filename,
+            "very_long_filename_truncated_at_boundary.jpg.supplemental-metadata.json"
+        );
+    }
+
+    #[test]
+    fn test_tier_7_large_threshold_no_underflow() {
+        let stem = "a".repeat(120);
+        let json_name = format!("{}bbbbbbbbbbbb.json", &stem[..108]);
+        let media_name = format!("{}.jpg", stem);
+
+        let json_pool = vec![create_json(&json_name)];
+        let mut config = Config::default();
+        config.matching.levenshtein_threshold = 20;
+        let matcher = Matcher::new(&json_pool, &config);
+        let media = create_media(1, &media_name, ".jpg");
+
+        let result = matcher.find_best_match(&media).unwrap();
+        assert_eq!(result.tier, 7);
+        assert_eq!(result.confidence, 0);
     }
 }
