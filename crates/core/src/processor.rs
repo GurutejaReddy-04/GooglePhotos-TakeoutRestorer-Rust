@@ -48,54 +48,9 @@ impl Default for SysinfoDiskChecker {
 
 impl DiskSpaceChecker for SysinfoDiskChecker {
     fn available_bytes(&self, path: &Path) -> u64 {
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            // Use GetDiskFreeSpaceExW to query only the target path's drive,
-            // avoiding full disk enumeration that can hang on unresponsive drives.
-            let wide_path: Vec<u16> = path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut free_bytes_available: u64 = 0;
-            let ret = unsafe {
-                windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-                    wide_path.as_ptr(),
-                    &mut free_bytes_available as *mut u64,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if ret != 0 {
-                free_bytes_available
-            } else {
-                u64::MAX // Fallback if API call fails
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            // On non-Windows, use sysinfo as a fallback
-            use sysinfo::Disks;
-            let disks = Disks::new_with_refreshed_list();
-            let mut best_match: Option<&sysinfo::Disk> = None;
-            let mut best_len = 0;
-            for disk in &disks {
-                let mount_point = disk.mount_point();
-                if path.starts_with(mount_point) {
-                    let len = mount_point.as_os_str().len();
-                    if len > best_len {
-                        best_len = len;
-                        best_match = Some(disk);
-                    }
-                }
-            }
-            if let Some(disk) = best_match {
-                disk.available_space()
-            } else {
-                u64::MAX
-            }
-        }
+        crate::validation::query_disk_space(path)
+            .map(|(avail, _)| avail)
+            .unwrap_or(u64::MAX)
     }
 }
 
@@ -190,15 +145,17 @@ impl<'a> Processor<'a> {
         self.ensure_output_dirs()?;
 
         // Eager startup sweep for this run's staging dir
-        if self.config.processing.output_mode != OutputMode::InPlace {
-            let run_staging_dir = self.output_dir.join(".staging").join(&self.run_id);
-            if run_staging_dir.exists() {
-                let _ = fs::remove_dir_all(&run_staging_dir);
-            }
+        let run_staging_dir = self.output_dir.join(".staging").join(&self.run_id);
+        if run_staging_dir.exists() {
+            let _ = fs::remove_dir_all(&run_staging_dir);
         }
 
-        // SEC-002: Pre-extraction validation
-        let pending_size = self.db.get_total_pending_size().unwrap_or(0);
+        // Pre-extraction disk capacity validation
+        let is_in_place = self.config.processing.output_mode == OutputMode::InPlace;
+        let pending_size = self
+            .db
+            .get_total_pending_size_for_mode(is_in_place)
+            .unwrap_or(0);
         let available = self.disk_checker.available_bytes(&self.output_dir);
         // Scale buffer dynamically: min(250MB, 10% of pending size), with a 50MB floor
         let safe_buffer = std::cmp::min(250_000_000, pending_size / 10).max(50_000_000);
@@ -280,14 +237,12 @@ impl<'a> Processor<'a> {
                                 {
                                     crate::logger::log_restoration_event(&format!(
                                         "SKIPPED (Unmatched disabled): {}",
-                                        media.filename
+                                        crate::logger::format_log_name(&media.filename)
                                     ));
-                                    if self.config.processing.output_mode != OutputMode::InPlace {
-                                        let staging_path = self.resolve_staging_path(&media);
-                                        if let Some(parent) = staging_path.parent() {
-                                            if parent.exists() {
-                                                let _ = fs::remove_dir_all(parent);
-                                            }
+                                    let staging_path = self.resolve_staging_path(&media);
+                                    if let Some(parent) = staging_path.parent() {
+                                        if parent.exists() {
+                                            let _ = fs::remove_dir_all(parent);
                                         }
                                     }
                                     if let Err(db_err) =
@@ -370,8 +325,8 @@ impl<'a> Processor<'a> {
                                             crate::logger::log_restoration_event(&format!(
                                                 "{}: {} -> {}",
                                                 status_tag,
-                                                media.filename,
-                                                final_path.display()
+                                                crate::logger::format_log_name(&media.filename),
+                                                crate::logger::format_log_path(&final_path)
                                             ));
 
                                             let bytes_written = if media.size > 0 {
@@ -401,17 +356,12 @@ impl<'a> Processor<'a> {
                                             });
 
                                             // Per-file sweep: ONLY if output was moved out of staging
-                                            if self.config.processing.output_mode
-                                                != OutputMode::InPlace
-                                            {
-                                                let staging_path =
-                                                    self.resolve_staging_path(&media);
-                                                if let Some(parent) = staging_path.parent() {
-                                                    if parent.exists()
-                                                        && !final_path.starts_with(parent)
-                                                    {
-                                                        let _ = fs::remove_dir_all(parent);
-                                                    }
+                                            let staging_path = self.resolve_staging_path(&media);
+                                            if let Some(parent) = staging_path.parent() {
+                                                if parent.exists()
+                                                    && !final_path.starts_with(parent)
+                                                {
+                                                    let _ = fs::remove_dir_all(parent);
                                                 }
                                             }
                                         }
@@ -423,7 +373,8 @@ impl<'a> Processor<'a> {
                                         );
                                         crate::logger::log_restoration_event(&format!(
                                             "ERROR: Failed to move {}: {}",
-                                            media.filename, move_err
+                                            crate::logger::format_log_name(&media.filename),
+                                            move_err
                                         ));
 
                                         let err_final =
@@ -458,14 +409,10 @@ impl<'a> Processor<'a> {
                                         });
 
                                         // Preserve staging if move to error failed or still inside staging
-                                        if self.config.processing.output_mode != OutputMode::InPlace
-                                        {
-                                            let staging_path = self.resolve_staging_path(&media);
-                                            if let Some(parent) = staging_path.parent() {
-                                                if parent.exists() && !err_final.starts_with(parent)
-                                                {
-                                                    let _ = fs::remove_dir_all(parent);
-                                                }
+                                        let staging_path = self.resolve_staging_path(&media);
+                                        if let Some(parent) = staging_path.parent() {
+                                            if parent.exists() && !err_final.starts_with(parent) {
+                                                let _ = fs::remove_dir_all(parent);
                                             }
                                         }
                                     }
@@ -478,7 +425,8 @@ impl<'a> Processor<'a> {
                                 );
                                 crate::logger::log_restoration_event(&format!(
                                     "ERROR: {}: {}",
-                                    media.filename, e
+                                    crate::logger::format_log_name(&media.filename),
+                                    e
                                 ));
 
                                 // Move to Errors subdirectory
@@ -506,12 +454,10 @@ impl<'a> Processor<'a> {
                                 });
 
                                 // Preserve staging if file still in staging
-                                if self.config.processing.output_mode != OutputMode::InPlace {
-                                    let staging_path = self.resolve_staging_path(&media);
-                                    if let Some(parent) = staging_path.parent() {
-                                        if parent.exists() && !final_path.starts_with(parent) {
-                                            let _ = fs::remove_dir_all(parent);
-                                        }
+                                let staging_path = self.resolve_staging_path(&media);
+                                if let Some(parent) = staging_path.parent() {
+                                    if parent.exists() && !final_path.starts_with(parent) {
+                                        let _ = fs::remove_dir_all(parent);
                                     }
                                 }
                             }
@@ -594,9 +540,10 @@ impl<'a> Processor<'a> {
                             fs::copy(p, &temp_dest).and_then(|_| fs::rename(&temp_dest, &dest));
                         if let Err(e) = copy_result {
                             let _ = fs::remove_file(&temp_dest);
+                            let err_msg = format!("Copy failed: {}", e);
                             if let Err(db_err) = self.db.enqueue_status_update(StatusUpdate::Error(
                                 media.id,
-                                format!("Copy failed: {}", e),
+                                err_msg.clone(),
                             )) {
                                 self.publisher.publish(AppEvent::Error {
                                     file_id: None,
@@ -605,6 +552,16 @@ impl<'a> Processor<'a> {
                                 });
                                 cancel.store(true, Ordering::Relaxed);
                             }
+                            self.publisher.publish(AppEvent::Error {
+                                file_id: Some(media.id),
+                                fatal: false,
+                                message: format!("{}: {}", media.filename, err_msg),
+                            });
+                            self.publisher.publish(AppEvent::FileProcessed {
+                                file_id: media.id,
+                                status: FileStatus::Error,
+                                bytes_written: 0,
+                            });
                         } else {
                             let _ = tx.send((media.clone(), dest));
                         }
@@ -814,7 +771,7 @@ impl<'a> Processor<'a> {
                                     if (prev + size) / 500_000_000 > prev / 500_000_000 {
                                         let avail =
                                             self.disk_checker.available_bytes(&self.output_dir);
-                                        if avail < 5_000_000_000 && avail != u64::MAX {
+                                        if avail < safe_buffer && avail != u64::MAX {
                                             self.publisher.publish(AppEvent::Error {
                                                 file_id: None,
                                                 fatal: true,
@@ -852,7 +809,13 @@ impl<'a> Processor<'a> {
                                             fatal: true,
                                             message: format!("Fatal persistence error: {}", db_err),
                                         });
+                                        cancel.store(true, Ordering::Relaxed);
                                     }
+                                    self.publisher.publish(AppEvent::Error {
+                                        file_id: Some(media.id),
+                                        fatal: false,
+                                        message: format!("{}: {}", media.filename, e),
+                                    });
                                     self.publisher.publish(AppEvent::FileProcessed {
                                         file_id: media.id,
                                         status: FileStatus::Error,
@@ -868,6 +831,7 @@ impl<'a> Processor<'a> {
         });
 
         if cancel.load(Ordering::Relaxed) {
+            let _ = self.db.flush();
             self.cleanup_staging();
             self.publisher.publish(AppEvent::CancellationAcknowledged);
             return Ok(());
@@ -880,17 +844,15 @@ impl<'a> Processor<'a> {
     }
 
     pub fn cleanup_staging(&self) {
-        if self.config.processing.output_mode != OutputMode::InPlace {
-            let run_staging_dir = self.output_dir.join(".staging").join(&self.run_id);
-            if run_staging_dir.exists() {
-                let _ = fs::remove_dir_all(&run_staging_dir);
-            }
-            let root_staging_dir = self.output_dir.join(".staging");
-            if root_staging_dir.exists() {
-                // Use remove_dir instead of remove_dir_all to only delete .staging if it is completely empty,
-                // preserving active staging subdirectories of concurrent runs.
-                let _ = fs::remove_dir(&root_staging_dir);
-            }
+        let run_staging_dir = self.output_dir.join(".staging").join(&self.run_id);
+        if run_staging_dir.exists() {
+            let _ = fs::remove_dir_all(&run_staging_dir);
+        }
+        let root_staging_dir = self.output_dir.join(".staging");
+        if root_staging_dir.exists() {
+            // Use remove_dir instead of remove_dir_all to only delete .staging if it is completely empty,
+            // preserving active staging subdirectories of concurrent runs.
+            let _ = fs::remove_dir(&root_staging_dir);
         }
     }
 
@@ -1064,10 +1026,7 @@ impl<'a> Processor<'a> {
         }
     }
 
-    /// Sets the file's modification and access times
-    /// Processes metadata for a single file: reads the matched JSON sidecar,
-    /// parses it, and writes EXIF metadata using an ExifTool engine from the pool.
-    /// Returns the parsed metadata if a JSON match existed (for timestamp setting).
+    /// Sets the file's modification and access times to the photo taken timestamp.
     fn set_file_timestamps(&self, path: &Path, taken_timestamp: i64) {
         let ft = filetime::FileTime::from_unix_time(taken_timestamp, 0);
         if let Err(e) = filetime::set_file_times(path, ft, ft) {
