@@ -48,7 +48,7 @@ impl Default for SettingsSnapshot {
             unmatched_enabled: true,
             anonymous_logging: false,
             output_mode: "copy".to_string(),
-            high_performance: false,
+            high_performance: true,
             theme: "System".to_string(),
         }
     }
@@ -181,6 +181,7 @@ pub struct ProcessingViewModelBuilder {
     pub search_query: String,
     pub status_filter: String,
     pub activity_logs: Vec<String>,
+    pub supported_video_extensions: Vec<String>,
 }
 
 impl ProcessingViewModelBuilder {
@@ -216,6 +217,7 @@ impl ProcessingViewModelBuilder {
             search_query: "".to_string(),
             status_filter: "All Files".to_string(),
             activity_logs: Vec::new(),
+            supported_video_extensions: core::config::Config::default().supported_video_extensions,
         }
     }
 }
@@ -240,6 +242,7 @@ impl ProcessingViewModelBuilder {
                 self.append_log(format!("Phase started: {}", name));
                 self.is_processing = true;
                 self.is_finished = false;
+                self.is_paused = name == "Paused";
                 if name.starts_with("Restoring") && self.start_time.is_none() {
                     self.completed_files = 0;
                 }
@@ -281,7 +284,12 @@ impl ProcessingViewModelBuilder {
             AppEvent::Warning { message } => {
                 self.append_log(format!("Warning: {}", message));
                 self.has_errors = true;
-                self.terminal_state = "completed_with_issues".to_string();
+                if !self.is_processing
+                    && self.terminal_state != "failed"
+                    && self.terminal_state != "cancelled"
+                {
+                    self.terminal_state = "completed_with_issues".to_string();
+                }
             }
             AppEvent::Error { fatal, message, .. } => {
                 self.append_log(format!(
@@ -290,9 +298,9 @@ impl ProcessingViewModelBuilder {
                     message
                 ));
                 self.has_errors = true;
-                self.terminal_state = "failed".to_string();
                 if fatal {
                     self.is_processing = false;
+                    self.is_paused = false;
                     self.is_finished = true;
                     self.current_phase_text = "Failed".to_string();
                     self.terminal_state = "failed".to_string();
@@ -311,7 +319,11 @@ impl ProcessingViewModelBuilder {
                 self.total_files = grand;
                 let total_done =
                     self.ok_count + self.error_count + self.skipped_count + self.unmatched_count;
-                let cnt = (completed as usize).max(total_done);
+                let cnt = if total_done > 0 {
+                    total_done
+                } else {
+                    completed as usize
+                };
                 self.completed_files = cnt.min(self.total_files);
             }
             AppEvent::RecentRunsLoaded(runs) => {
@@ -330,6 +342,7 @@ impl ProcessingViewModelBuilder {
 
                 self.settings.high_performance = config.processing.high_performance;
                 self.settings.theme = config.ui.theme.clone();
+                self.supported_video_extensions = config.supported_video_extensions;
             }
             AppEvent::DestinationValidated(res) => {
                 self.settings.destination_path = Some(res.path.to_string_lossy().to_string());
@@ -363,9 +376,10 @@ impl ProcessingViewModelBuilder {
             AppEvent::RunCompleted { results } => {
                 self.append_log("Restoration run complete.".to_string());
                 self.is_processing = false;
+                self.is_paused = false;
                 self.is_finished = true;
-                self.completed_files = self.total_files;
-                if self.terminal_state != "failed" {
+                if self.terminal_state != "failed" && self.terminal_state != "cancelled" {
+                    self.completed_files = self.total_files;
                     self.current_phase_text = "Finished".to_string();
                     self.terminal_state = if self.has_errors {
                         "completed_with_issues".to_string()
@@ -381,15 +395,7 @@ impl ProcessingViewModelBuilder {
                     .into_iter()
                     .map(|m| {
                         let ext = m.extension.to_lowercase();
-                        let is_video = ext == ".mp4"
-                            || ext == ".mov"
-                            || ext == ".avi"
-                            || ext == ".mkv"
-                            || ext == ".webm"
-                            || ext == ".wmv"
-                            || ext == ".flv"
-                            || ext == ".m4v"
-                            || ext == ".3gp";
+                        let is_video = self.supported_video_extensions.iter().any(|v| v == &ext);
 
                         if m.status.is_terminal() && m.status != FileStatus::Skipped {
                             if is_video {
@@ -438,6 +444,7 @@ impl ProcessingViewModelBuilder {
             }
             AppEvent::CancellationAcknowledged => {
                 self.is_processing = false;
+                self.is_paused = false;
                 self.is_finished = true;
                 self.current_phase_text = "Cancelled".to_string();
                 self.terminal_state = "cancelled".to_string();
@@ -612,6 +619,7 @@ fn format_time(seconds: u64) -> String {
 mod tests {
     use super::ProcessingViewModelBuilder;
     use core::events::AppEvent;
+    use core::state_db::FileStatus;
 
     #[test]
     fn fatal_errors_remain_failed_after_the_terminal_event() {
@@ -641,5 +649,97 @@ mod tests {
         assert!(snapshot.is_finished);
         assert_eq!(snapshot.terminal_state, "cancelled");
         assert_eq!(snapshot.current_phase_text, "Cancelled");
+    }
+
+    #[test]
+    fn non_fatal_error_results_in_completed_with_issues_not_failed() {
+        let mut builder = ProcessingViewModelBuilder::new();
+        builder.apply_event(AppEvent::ProcessingPhaseStarted {
+            name: "Processing".to_string(),
+            total_files: Some(10),
+        });
+        builder.apply_event(AppEvent::Error {
+            file_id: Some(1),
+            fatal: false,
+            message: "Corrupt JPEG header".to_string(),
+        });
+        builder.apply_event(AppEvent::RunCompleted {
+            results: Vec::new(),
+        });
+
+        let snapshot = builder.build_snapshot();
+        assert!(snapshot.is_finished);
+        assert!(snapshot.has_errors);
+        assert_eq!(snapshot.terminal_state, "completed_with_issues");
+        assert_eq!(snapshot.current_phase_text, "Finished");
+    }
+
+    #[test]
+    fn cancelled_state_preserved_after_run_completed() {
+        let mut builder = ProcessingViewModelBuilder::new();
+        builder.apply_event(AppEvent::CancellationAcknowledged);
+        builder.apply_event(AppEvent::RunCompleted {
+            results: Vec::new(),
+        });
+
+        let snapshot = builder.build_snapshot();
+        assert!(snapshot.is_finished);
+        assert_eq!(snapshot.terminal_state, "cancelled");
+        assert_eq!(snapshot.current_phase_text, "Cancelled");
+    }
+
+    #[test]
+    fn pause_and_resume_phases_update_is_paused() {
+        let mut builder = ProcessingViewModelBuilder::new();
+        builder.apply_event(AppEvent::ProcessingPhaseStarted {
+            name: "Paused".to_string(),
+            total_files: None,
+        });
+        assert!(builder.build_snapshot().is_paused);
+
+        builder.apply_event(AppEvent::ProcessingPhaseStarted {
+            name: "Processing".to_string(),
+            total_files: None,
+        });
+        assert!(!builder.build_snapshot().is_paused);
+    }
+
+    #[test]
+    fn warning_during_processing_does_not_mark_terminal_state_prematurely() {
+        let mut builder = ProcessingViewModelBuilder::new();
+        builder.apply_event(AppEvent::ProcessingPhaseStarted {
+            name: "Processing".to_string(),
+            total_files: Some(5),
+        });
+        builder.apply_event(AppEvent::Warning {
+            message: "Auto-Heal renamed extension".to_string(),
+        });
+
+        let mid = builder.build_snapshot();
+        assert!(mid.is_processing);
+        assert_eq!(mid.terminal_state, "running");
+    }
+
+    #[test]
+    fn progress_stats_does_not_oscillate_completed_files_ahead_of_finished_items() {
+        let mut builder = ProcessingViewModelBuilder::new();
+        builder.apply_event(AppEvent::ProcessingPhaseStarted {
+            name: "Processing".to_string(),
+            total_files: Some(10),
+        });
+        builder.apply_event(AppEvent::FileProcessed {
+            file_id: 1,
+            status: FileStatus::Completed,
+            bytes_written: 100,
+        });
+        builder.apply_event(AppEvent::ProgressStats {
+            completed: 8,
+            total: 10,
+            eta_seconds: None,
+            speed_bps: 100,
+        });
+
+        let snap = builder.build_snapshot();
+        assert_eq!(snap.completed_files, 1);
     }
 }
