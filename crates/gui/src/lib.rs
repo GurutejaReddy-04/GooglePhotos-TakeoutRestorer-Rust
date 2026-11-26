@@ -283,7 +283,7 @@ impl GuiRunner {
             if let Some(ui) = ui_handle_resume.upgrade() {
                 match dispatcher_resume.dispatch(UiCommand::ResumeRun(id.to_string())) {
                     Ok(()) => {
-                        show_timed_feedback(&ui, "Resuming saved session…", false);
+                        show_timed_feedback(&ui, "Resuming saved session...", false);
                         ui.set_active_tab(1);
                     }
                     Err(error) => {
@@ -392,9 +392,12 @@ impl GuiRunner {
         let dispatcher_start = self.dispatcher.clone();
         let ui_handle_start = ui.as_weak();
         ui.on_start_processing(move || {
-            let _ = dispatcher_start.dispatch(UiCommand::StartProcessing);
+            let result = dispatcher_start.dispatch(UiCommand::StartProcessing);
             if let Some(ui) = ui_handle_start.upgrade() {
-                ui.set_active_tab(1);
+                match result {
+                    Ok(()) => ui.set_active_tab(1),
+                    Err(error) => show_timed_feedback(&ui, &error, true),
+                }
             }
         });
 

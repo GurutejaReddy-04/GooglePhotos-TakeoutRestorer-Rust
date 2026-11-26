@@ -168,15 +168,22 @@ export component MainWindow inherits Window {
                                             width: 9px;
                                             height: 9px;
                                             border-radius: 4.5px;
-                                            background: root.processing.is_processing ? Theme.accent_primary :
-                                                        (root.processing.is_finished ? Theme.status_success : Theme.text_disabled);
+                                            background: root.processing.is_paused ? Theme.status_warning :
+                                                        (root.processing.is_processing ? Theme.accent_primary :
+                                                        (root.processing.terminal_state == "failed" ? Theme.status_error :
+                                                        ((root.processing.terminal_state == "cancelled" || root.processing.terminal_state == "completed_with_issues") ? Theme.status_warning :
+                                                        (root.processing.is_finished ? Theme.status_success : Theme.text_disabled))));
                                         }
                                     }
 
                                     // Status Text
                                     Text {
-                                        text: root.processing.is_processing ? "Restoring..." :
-                                              (root.processing.is_finished ? "Restoration Complete" : "Engine Idle");
+                                        text: root.processing.is_paused ? "Paused" :
+                                              (root.processing.is_processing ? "Restoring..." :
+                                              (root.processing.terminal_state == "failed" ? "Restoration Failed" :
+                                              (root.processing.terminal_state == "cancelled" ? "Restoration Cancelled" :
+                                              (root.processing.terminal_state == "completed_with_issues" ? "Completed with Warnings" :
+                                              (root.processing.is_finished ? "Restoration Complete" : "Engine Idle")))));
                                         color: root.processing.is_processing ? Theme.accent_primary : Theme.text_secondary;
                                         font-size: Theme.text_xs;
                                         font-weight: Theme.font_weight_semibold;
@@ -558,7 +565,7 @@ export component MainWindow inherits Window {
                                             }
 
                                             UtilityProgress {
-                                                progress: root.settings.destination_validation.pct_free > 0.0 ? (100.0 - root.settings.destination_validation.pct_free) / 100.0 : 0.0;
+                                                progress: root.settings.destination_validation.total_gb > 0.0 ? Math.min(1.0, Math.max(0.0, (100.0 - root.settings.destination_validation.pct_free) / 100.0)) : 0.0;
                                             }
 
                                             if (root.settings.destination_validation.message != ""): Text {
@@ -639,7 +646,6 @@ export component MainWindow inherits Window {
                                     if (root.settings.output_mode == "in-place") {
                                         root.show_inplace_confirmation = true;
                                     } else {
-                                        root.active_tab = 1;
                                         root.start_processing();
                                     }
                                 }
@@ -1210,7 +1216,6 @@ export component MainWindow inherits Window {
         is_warning: true;
         accepted => {
             root.show_inplace_confirmation = false;
-            root.active_tab = 1;
             root.start_processing();
         }
         rejected => {
