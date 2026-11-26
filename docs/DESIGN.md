@@ -54,36 +54,33 @@ Components must NEVER hardcode colors or sizes. They must bind to `Theme.slint`.
 - Stroke width: 1.5px. Monochrome, inheriting `text_primary` or `text_secondary`.
 
 ### Animation Tokens
-- `duration_instant`: 0ms (Used for focus rings).
-- `duration_fast`: 100ms (Hover state transitions).
+- `duration_fast`: 150ms (Hover state transitions).
 - `duration_normal`: 200ms (Dialog pop-ins, page transitions).
 - `easing_standard`: ease-in-out.
 
 ## 4. Component Definitions
 
 ### Buttons
-- **Primary:** `accent_primary` bg, `text_inverted`, 1px border. Used ONLY for the main "Next" or "Start" action.
+- **Primary:** `accent_primary` bg, `text_on_accent`, 1px border. Used ONLY for the main "Next" or "Start" action.
 - **Secondary:** `bg_surface`, `text_primary`, 1px `border_subtle`. Default action.
 - **Ghost:** Transparent bg, `text_secondary`. Highlights on hover. For tertiary actions.
-- **Danger:** `status_error` bg, `text_inverted`. For irreversible destructive actions.
+- **Danger:** `status_error` bg, `text_on_danger`. For irreversible destructive actions.
 
 ### Cards & File Systems
-- **Default Card:** `bg_surface`, `border_subtle`, 6px radius. Static container.
+- **Default Card:** `bg_surface`, `border_subtle`, `radius_md` (8px) radius. Static container.
 - **Interactive File Card:** Includes hover state (`bg_hover`) and dense layout for ZIP/Folder picking. Displays path, size, and a secondary action (Remove).
 
 ### Tables
-- **Dense Table:** 24px row height. Alternating backgrounds (`bg_panel`, `bg_surface`) for readability without gridlines.
+- **Dense Table:** 56px row height for result items (`36px` header). Clean divider borders without gridlines.
 
-### Inputs
-- **Text / Picker:** 28px fixed height, `bg_surface`, `text_sm`. Border transitions to `border_focus` on active.
+### Inputs & Controls
+- **Controls / Picker:** `control_height` (36px) standard height, `compact_control_height` (32px) compact height, `bg_surface`, `text_sm`. Border transitions to `border_focus` on active.
 
-### Dialogs & Recovery
-- **Modal Dialog:** Centers over an 80% opacity `bg_app` scrim. Max width 400px. Used for Fatal Errors and Recovery prompts.
-- **Recovery Banner:** A distinct yellow (`status_warning`) full-width banner injected at the top of the Welcome page, rather than a blocking dialog, allowing the user to read context before deciding.
+### Dialogs
+- **Modal Dialog:** Centers over an 80% opacity `bg_app` scrim. Used for Fatal Errors and destructive confirmations.
 
 ### Loading States
-- **Skeletons:** Pulsing background (`bg_surface` to `bg_hover`) over 1000ms duration. Used before table data populates.
-- **Progress Bar:** Flat 4px height, sharp corners. Track is `border_subtle`, fill is `accent_primary`.
+- **Progress Bar:** Flat `6px` height (`UtilityProgress`), rounded caps. Track is `bg_subtle`, fill is `accent_primary`.
 
 ## 5. Implementation Status
-This document serves as the ground truth for Phase B UI Redesign. Components must be verified in `ComponentPreview.slint` prior to integrating with application logic.
+This document defines the shared design tokens in `crates/gui/ui/components/Theme.slint` and layout conventions for `MainWindow.slint`.

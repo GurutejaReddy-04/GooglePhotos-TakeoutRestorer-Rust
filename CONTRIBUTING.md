@@ -54,4 +54,4 @@ cargo test --workspace
 1. **Create a Feature Branch:** `git checkout -b feature/my-cool-feature`
 2. **Commit Changes:** Write clear, descriptive commit messages.
 3. **Verify Safety:** Ensure no personal machine paths or secrets are committed.
-4. **Submit PR:** Push to your fork and open a Pull Request against `master`.
+4. **Submit PR:** Push to your fork and open a Pull Request against `main`.

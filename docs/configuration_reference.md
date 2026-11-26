@@ -26,8 +26,8 @@ default_image_extension = ".jpg"
 default_video_extension = ".mov"
 
 [processing]
-# Max concurrent background workers for ExifTool writes. Set to 0 for automatic core detection.
-max_workers = 0
+# Max concurrent background workers for ExifTool writes when high_performance is false (minimum 1).
+max_workers = 4
 
 # Enable embedding GPS coordinates from sidecar metadata into media files. Defaults to true.
 gps_enabled = true

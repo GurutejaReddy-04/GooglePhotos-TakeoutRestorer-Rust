@@ -39,7 +39,7 @@ ExifTool's persistent `-stay_open` IPC protocol strictly requires **`\n` (LF)** 
 
 ## 3. Benchmarking Guidelines & Test Fixture Overhead
 
-- **Harness Overhead:** The small integration test fixture (`tests/fixtures/small_dataset`, 120 files) has **~80% fixed harness overhead** (process startup, Rayon thread pool initialization, in-memory SQLite setup, tempdir creation, and mock process execution).
+- **Harness Overhead:** The small integration test fixture (`tests/fixtures/small_dataset`, 120 files generated on demand by the test suite) has **~80% fixed harness overhead** (process startup, Rayon thread pool initialization, in-memory SQLite setup, tempdir creation, and mock process execution).
 - **Micro-Optimization Benchmarking:** Small fixture runs (120 files) are intended for integration correctness verification and cannot reliably isolate micro-optimizations below the OS noise floor (~100ms variance).
 - **Accurate Profiling:** Anyone measuring micro-optimization performance must:
   1. Use larger test datasets containing **1,000+ real media files**.
@@ -49,7 +49,7 @@ ExifTool's persistent `-stay_open` IPC protocol strictly requires **`\n` (LF)** 
 
 ## 4. Known Limitations & Future Optimization Architecture
 
-For a detailed breakdown of identified throughput governors, system audit findings, and future optimization milestones (v0.2.0), see [`ROADMAP.md`](./ROADMAP.md).
+For a detailed breakdown of identified throughput governors and future optimization milestones (v0.3.0), see [`ROADMAP.md`](./ROADMAP.md).
 
 Key architectural items tracked for future optimization include:
 1. **Global File Move Lock:** Replacing `FILE_MOVE_MUTEX` in `processor.rs` with lock-free atomic destination resolution.
