@@ -11,6 +11,13 @@ ignore = [
     "RUSTSEC-2026-0391",
     "RUSTSEC-2026-0398",
     "RUSTSEC-2026-0403",
+    # Transitive / MSRV-blocked advisories pending upstream crate upgrades
+    "RUSTSEC-2026-0414",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0433",
+    "RUSTSEC-2026-0459",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
 ]
 
 [licenses]
