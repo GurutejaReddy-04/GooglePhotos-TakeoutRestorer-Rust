@@ -98,17 +98,40 @@ impl CoreDispatcher {
             }
         }
 
-        let mut active_db = self.db_path.lock().unwrap_or_else(|e| e.into_inner());
-        *active_db = Some(db_path.clone());
-        drop(active_db);
+        if self.is_running.load(Ordering::SeqCst) {
+            return Err("Cannot resume a run while processing is active".to_string());
+        }
+
+        let prev_db_path = self
+            .db_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let prev_output_dir = self
+            .output_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        *self.db_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(db_path.clone());
         self.cancel_token.store(false, Ordering::SeqCst);
         self.pause_token.store(false, Ordering::SeqCst);
 
-        if let Ok(db) = app_core::state_db::StateDatabase::open(&db_path) {
-            let mut config = app_core::config::Config::default();
-            if let Ok(Some(persisted_dest)) = db.load_execution_contract(&mut config) {
-                *self.output_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(persisted_dest);
+        if let Ok(conn) = rusqlite::Connection::open(&db_path) {
+            if let Ok(dest_str) = conn.query_row(
+                "SELECT value FROM run_config WHERE key = 'destination'",
+                [],
+                |row| row.get::<_, String>(0),
+            ) {
+                *self.output_dir.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(PathBuf::from(dest_str));
             }
+        }
+
+        if let Err(err) = self.dispatch(UiCommand::StartProcessing) {
+            *self.db_path.lock().unwrap_or_else(|e| e.into_inner()) = prev_db_path;
+            *self.output_dir.lock().unwrap_or_else(|e| e.into_inner()) = prev_output_dir;
+            return Err(err);
         }
 
         self.publisher.publish(AppEvent::RecentRunsLoaded(
@@ -119,7 +142,6 @@ impl CoreDispatcher {
             total_files: None,
         });
 
-        self.dispatch(UiCommand::StartProcessing)?;
         Ok(())
     }
 
@@ -245,6 +267,19 @@ impl CommandDispatcher for CoreDispatcher {
                     return Err("Processing is already active".to_string());
                 }
 
+                // RAII guard acquired immediately after compare_exchange so ANY early
+                // validation failure or panic automatically releases `is_running`.
+                struct RunningGuard(Arc<AtomicBool>);
+                impl Drop for RunningGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let running_guard = RunningGuard(Arc::clone(&self.is_running));
+
+                // Reap any previously finished pipeline thread handle before spawning a new one
+                self.join_pipeline();
+
                 let inputs = self
                     .input_dirs
                     .lock()
@@ -266,17 +301,27 @@ impl CommandDispatcher for CoreDispatcher {
                     return Err("No input directories selected".to_string());
                 }
 
+                let config_snapshot = self
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+
+                if config_snapshot.processing.output_mode == OutputMode::InPlace
+                    && app_core::validation::validate_inplace_zip(&inputs).is_some()
+                {
+                    return Err(
+                        "ZIP archives cannot be processed in InPlace mode. Please select Copy mode."
+                            .to_string(),
+                    );
+                }
+
                 let out_dir = match output {
                     Some(o) => o,
                     None => {
                         if !is_resume {
-                            let is_inplace = self
-                                .config
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .processing
-                                .output_mode
-                                == app_core::config::OutputMode::InPlace;
+                            let is_inplace =
+                                config_snapshot.processing.output_mode == OutputMode::InPlace;
                             if is_inplace && !inputs.is_empty() {
                                 inputs[0].clone()
                             } else {
@@ -302,21 +347,14 @@ impl CommandDispatcher for CoreDispatcher {
                 let publisher = Arc::clone(&self.publisher);
 
                 // Offload Core execution to a background orchestrator thread
-                let is_running_clone = Arc::clone(&self.is_running);
-                struct RunningGuard(Arc<AtomicBool>);
-                impl Drop for RunningGuard {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::SeqCst);
-                    }
-                }
-
                 let handle = thread::spawn(move || {
-                    let _guard = RunningGuard(is_running_clone);
+                    let _guard = running_guard;
                     if let Err(e) = run_core_pipeline(
                         inputs,
                         out_dir,
                         db_path,
                         use_system_exiftool,
+                        config_snapshot,
                         cancel,
                         pause,
                         publisher.clone(),
@@ -341,7 +379,14 @@ impl CommandDispatcher for CoreDispatcher {
             }
             UiCommand::CancelProcessing => {
                 self.cancel_token.store(true, Ordering::SeqCst);
-                self.publisher.publish(AppEvent::CancellationAcknowledged);
+                if self.is_running.load(Ordering::SeqCst) {
+                    self.publisher.publish(AppEvent::ProcessingPhaseStarted {
+                        name: "Cancelling...".to_string(),
+                        total_files: None,
+                    });
+                } else {
+                    self.publisher.publish(AppEvent::CancellationAcknowledged);
+                }
                 Ok(())
             }
             UiCommand::PauseProcessing => {
@@ -415,28 +460,11 @@ impl CommandDispatcher for CoreDispatcher {
                         };
                     }
                     "high_performance" => {
-                        let is_enabled = value == "true";
-                        config.processing.high_performance = is_enabled;
-                        if is_enabled {
-                            let avail = std::thread::available_parallelism()
-                                .map(|n| n.get() * 2)
-                                .unwrap_or(8);
-                            config.processing.max_workers = avail;
-                            *self
-                                .concurrency_limit
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = avail;
-                        } else {
-                            let cores = std::thread::available_parallelism()
-                                .map(|n| n.get())
-                                .unwrap_or(4);
-                            let baseline = (cores * 3 / 4).clamp(4, 16);
-                            config.processing.max_workers = baseline;
-                            *self
-                                .concurrency_limit
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = baseline;
-                        }
+                        config.processing.high_performance = value == "true";
+                        *self
+                            .concurrency_limit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = config.effective_worker_count();
                     }
                     "theme" => config.ui.theme = value,
                     _ => {}
@@ -458,9 +486,12 @@ impl CommandDispatcher for CoreDispatcher {
                 Ok(())
             }
             UiCommand::ResetState => {
+                if self.is_running.load(Ordering::SeqCst) {
+                    return Err("Cannot reset state while processing is active".to_string());
+                }
+                self.join_pipeline();
                 self.cancel_token.store(false, Ordering::SeqCst);
                 self.pause_token.store(false, Ordering::SeqCst);
-                self.is_running.store(false, Ordering::SeqCst);
                 *self.db_path.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *self.input_dirs.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
                 *self.output_dir.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -481,31 +512,28 @@ impl CommandDispatcher for CoreDispatcher {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_core_pipeline(
     inputs: Vec<PathBuf>,
     mut output: PathBuf,
     db_path: Option<PathBuf>,
     use_system_exiftool: bool,
+    mut config: Config,
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     publisher: Arc<Broadcaster>,
 ) -> Result<(), app_core::error::AppError> {
-    let mut config = Config::load()?;
+    config.validate()?;
+    app_core::logger::set_anonymous_logging(config.processing.anonymous_logging);
 
     // Validate ZIP + InPlace before any processing begins
-    if config.processing.output_mode == OutputMode::InPlace {
-        let has_zip = inputs.iter().any(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("zip"))
-                .unwrap_or(false)
-        });
-        if has_zip {
-            return Err(app_core::error::AppError::Config(
-                "ZIP archives cannot be processed in InPlace mode. Please select Copy mode."
-                    .to_string(),
-            ));
-        }
+    if config.processing.output_mode == OutputMode::InPlace
+        && app_core::validation::validate_inplace_zip(&inputs).is_some()
+    {
+        return Err(app_core::error::AppError::Config(
+            "ZIP archives cannot be processed in InPlace mode. Please select Copy mode."
+                .to_string(),
+        ));
     }
 
     let _os_governor =
@@ -528,20 +556,7 @@ pub fn run_core_pipeline(
         exiftool_manager.exiftool_path()
     };
 
-    let pool_size = if config.processing.high_performance {
-        std::thread::available_parallelism()
-            .map(|n| n.get().clamp(8, 32))
-            .unwrap_or(8)
-    } else {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        if config.processing.max_workers > 0 {
-            config.processing.max_workers.clamp(1, cores * 2)
-        } else {
-            (cores * 3 / 4).clamp(4, 16)
-        }
-    };
+    let pool_size = config.effective_worker_count();
     let pool = ExifToolPool::new(binary_path, pool_size)?;
 
     let is_resume = db_path.is_some();
@@ -618,6 +633,7 @@ pub fn run_core_pipeline(
         if let Ok(Some(persisted_dest)) = db.load_execution_contract(&mut config) {
             output = persisted_dest;
         }
+        app_core::logger::set_anonymous_logging(config.processing.anonymous_logging);
     } else {
         db.save_execution_contract(&config, &output)?;
     }
@@ -627,7 +643,7 @@ pub fn run_core_pipeline(
     app_core::logger::log_restoration_event(&format!("=== Takeout Restorer Run: {} ===", run_id));
     app_core::logger::log_restoration_event(&format!(
         "Destination: {} | Mode: {:?} | Workers: {} | High Performance: {}",
-        output.display(),
+        app_core::logger::format_log_path(&output),
         config.processing.output_mode,
         pool_size,
         config.processing.high_performance
@@ -646,6 +662,9 @@ pub fn run_core_pipeline(
 
     if cancel.load(Ordering::SeqCst) {
         app_core::logger::log_restoration_event("Run cancelled during scanning.");
+        publisher.publish(AppEvent::CancellationAcknowledged);
+        pool.shutdown();
+        app_core::logger::flush_active_log_file();
         return Ok(());
     }
 
@@ -655,12 +674,18 @@ pub fn run_core_pipeline(
 
     if cancel.load(Ordering::SeqCst) {
         app_core::logger::log_restoration_event("Run cancelled during matching.");
+        publisher.publish(AppEvent::CancellationAcknowledged);
+        pool.shutdown();
+        app_core::logger::flush_active_log_file();
         return Ok(());
     }
 
+    let total_for_progress = db
+        .get_total_media_count()
+        .unwrap_or(stats.media_count as u64);
     publisher.publish(AppEvent::ProcessingPhaseStarted {
         name: "Processing".to_string(),
-        total_files: Some(stats.media_count as u64),
+        total_files: Some(total_for_progress),
     });
 
     processor.run_processing_phase(&cancel, &pause)?;
@@ -683,11 +708,11 @@ pub fn run_core_pipeline(
         completed_count, unmatched_count, error_count
     ));
 
-    publisher.publish(AppEvent::RunCompleted { results });
-
-    // Gracefully shut down ExifTool processes
+    // Shut down ExifTool processes and flush logs before publishing final completion
     pool.shutdown();
     app_core::logger::flush_active_log_file();
+
+    publisher.publish(AppEvent::RunCompleted { results });
 
     Ok(())
 }
@@ -753,21 +778,98 @@ mod tests {
             panic!("Expected ProcessingPhaseStarted with name Paused");
         }
     }
-}
-#[test]
-fn test_high_performance_off() {
-    let mut config = app_core::config::Config::default();
-    config.processing.high_performance = false;
-    config.processing.max_workers = 2;
-    assert!(!config.processing.high_performance);
 
-    let pool_size = if config.processing.high_performance {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(8)
-    } else {
-        config.processing.max_workers.max(1)
-    };
+    #[test]
+    fn test_start_processing_validation_error_does_not_lock_out_future_runs() {
+        let publisher = Arc::new(Broadcaster::new());
+        let dispatcher = CoreDispatcher {
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            publisher: Arc::clone(&publisher),
+            input_dirs: Arc::new(Mutex::new(Vec::new())),
+            output_dir: Arc::new(Mutex::new(None)),
+            db_path: Arc::new(Mutex::new(None)),
+            use_system_exiftool: Arc::new(Mutex::new(true)),
+            concurrency_limit: Arc::new(Mutex::new(4)),
+            config: Arc::new(Mutex::new(Config::default())),
+            is_running: Arc::new(AtomicBool::new(false)),
+            pipeline_thread: Arc::new(Mutex::new(None)),
+        };
 
-    assert_eq!(pool_size, 2);
+        // First call fails validation because no inputs are selected
+        let err1 = dispatcher.dispatch(UiCommand::StartProcessing).unwrap_err();
+        assert!(err1.contains("No input directories"));
+        assert!(
+            !dispatcher.is_running.load(Ordering::SeqCst),
+            "is_running must be released on validation failure"
+        );
+
+        // Second call with inputs but no output also fails validation, NOT "already active"
+        dispatcher
+            .dispatch(UiCommand::SelectInputDirectory("/tmp/some_input".into()))
+            .unwrap();
+        let err2 = dispatcher.dispatch(UiCommand::StartProcessing).unwrap_err();
+        assert!(err2.contains("No output directory"));
+        assert!(
+            !dispatcher.is_running.load(Ordering::SeqCst),
+            "is_running must be released on missing output failure"
+        );
+    }
+
+    #[test]
+    fn test_reset_state_rejected_while_running() {
+        let publisher = Arc::new(Broadcaster::new());
+        let dispatcher = CoreDispatcher {
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            publisher: Arc::clone(&publisher),
+            input_dirs: Arc::new(Mutex::new(vec![PathBuf::from("/tmp/in")])),
+            output_dir: Arc::new(Mutex::new(Some(PathBuf::from("/tmp/out")))),
+            db_path: Arc::new(Mutex::new(None)),
+            use_system_exiftool: Arc::new(Mutex::new(true)),
+            concurrency_limit: Arc::new(Mutex::new(4)),
+            config: Arc::new(Mutex::new(Config::default())),
+            is_running: Arc::new(AtomicBool::new(true)),
+            pipeline_thread: Arc::new(Mutex::new(None)),
+        };
+
+        let err = dispatcher.dispatch(UiCommand::ResetState).unwrap_err();
+        assert!(err.contains("Cannot reset state while processing is active"));
+        assert!(
+            dispatcher.is_running.load(Ordering::SeqCst),
+            "ResetState must not overwrite is_running while a pipeline is active"
+        );
+    }
+
+    #[test]
+    fn test_high_performance_off_uses_configured_workers() {
+        let mut config = Config::default();
+        config.processing.high_performance = false;
+        config.processing.max_workers = 2;
+        assert_eq!(config.effective_worker_count(), 2);
+    }
+
+    #[test]
+    fn test_start_processing_rejects_zip_in_place_synchronously() {
+        let publisher = Arc::new(Broadcaster::new());
+        let mut config = Config::default();
+        config.processing.output_mode = OutputMode::InPlace;
+        let dispatcher = CoreDispatcher {
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            pause_token: Arc::new(AtomicBool::new(false)),
+            publisher,
+            input_dirs: Arc::new(Mutex::new(vec![PathBuf::from("/tmp/takeout.zip")])),
+            output_dir: Arc::new(Mutex::new(None)),
+            db_path: Arc::new(Mutex::new(None)),
+            use_system_exiftool: Arc::new(Mutex::new(true)),
+            concurrency_limit: Arc::new(Mutex::new(4)),
+            config: Arc::new(Mutex::new(config)),
+            is_running: Arc::new(AtomicBool::new(false)),
+            pipeline_thread: Arc::new(Mutex::new(None)),
+        };
+
+        let err = dispatcher.dispatch(UiCommand::StartProcessing).unwrap_err();
+        assert!(err.contains("ZIP archives cannot be processed in InPlace mode"));
+        assert!(!dispatcher.is_running.load(Ordering::SeqCst));
+    }
 }

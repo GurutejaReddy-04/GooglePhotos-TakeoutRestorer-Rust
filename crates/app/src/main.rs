@@ -91,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         output_dir: Arc::new(Mutex::new(cli.output.clone())),
         db_path: Arc::new(Mutex::new(cli.db_path.clone())),
         use_system_exiftool: Arc::new(Mutex::new(cli.use_system_exiftool)),
-        concurrency_limit: Arc::new(Mutex::new(config.processing.max_workers)),
+        concurrency_limit: Arc::new(Mutex::new(config.effective_worker_count())),
         config: Arc::new(Mutex::new(config.clone())),
         is_running: Arc::new(AtomicBool::new(false)),
         pipeline_thread: Arc::new(Mutex::new(None)),
@@ -99,10 +99,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(feature = "gui")]
     if cli.gui || (cli.inputs.is_empty() && cli.output.is_none()) {
+        let dispatcher_gui = Arc::clone(&dispatcher);
         let runner = GuiRunner::new(dispatcher, snapshot_rx, config.ui.theme.clone());
         let res = runner.run();
 
-        // Kill spawned ExifTool instances before exit
+        // Request cooperative cancellation and wait for the pipeline thread to flush
+        // SQLite WAL and close ExifTool cleanly before forceful fallback cleanup.
+        cancel_token.store(true, Ordering::SeqCst);
+        dispatcher_gui.join_pipeline();
+
         app_core::exiftool::cleanup_all_processes();
         app_core::logger::close_active_log_file();
 
